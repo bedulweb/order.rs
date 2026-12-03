@@ -1,4 +1,9 @@
 //! One persistent reminder per open Obayito instant order with a known ship-by deadline.
+//!
+//! BigSeller encodes its timestamps as WIB wall-clock time read as UTC, so a stored
+//! `ship_by_at` is 7 hours after the marketplace's real deadline. Verified on production
+//! against Satulo on 2026-12-03: Shopee `ship_by_date` and TikTok `rts_sla_time` both equal
+//! `ship_by_at - 7h`. [`TRUE_SHIP_BY`] undoes that shift.
 
 use crate::{
     batch::format_wib,
@@ -40,6 +45,9 @@ pub(crate) fn start(
     })))
 }
 
+/// The marketplace's real ship-by deadline for an `orders` row aliased `o`.
+const TRUE_SHIP_BY: &str = "(o.ship_by_at - interval '7 hours')";
+
 #[derive(sqlx::FromRow)]
 struct Reminder {
     order_id: i64,
@@ -50,25 +58,26 @@ struct Reminder {
 }
 
 async fn scan(pool: &PgPool, account_id: i64, client: &WazapinClient) -> Result<()> {
-    let due: Vec<Reminder> = sqlx::query_as(
+    let sql = format!(
         r#"
-        SELECT o.id AS order_id, o.platform_order_id, o.ship_by_at AS ship_by,
+        SELECT o.id AS order_id, o.platform_order_id, {TRUE_SHIP_BY} AS ship_by,
                COALESCE(r.attempt, 0) AS attempt, r.message_id
         FROM orders o
         LEFT JOIN obayito_deadline_reminders r ON r.order_id = o.id
         WHERE o.account_id = $1 AND o.state IN ('new', 'processing', 'pickup')
           AND LOWER(CONCAT_WS(' ', o.buyer_shipping_carrier, o.shipment_provider,
                               o.shipping_carrier_name)) LIKE ANY($2)
-          AND o.ship_by_at <= now() + interval '15 minutes'
+          AND {TRUE_SHIP_BY} <= now() + interval '15 minutes'
           AND r.sent_at IS NULL AND COALESCE(r.retry_at, now()) <= now()
         ORDER BY r.retry_at NULLS FIRST, o.ship_by_at, o.id
         LIMIT 100
-        "#,
-    )
-    .bind(account_id)
-    .bind(carrier_patterns())
-    .fetch_all(pool)
-    .await?;
+        "#
+    );
+    let due: Vec<Reminder> = sqlx::query_as(&sql)
+        .bind(account_id)
+        .bind(carrier_patterns())
+        .fetch_all(pool)
+        .await?;
 
     let mut tasks = JoinSet::new();
     for reminder in due {
@@ -192,12 +201,12 @@ mod tests {
                 message_id text, retry_at timestamptz DEFAULT now() NOT NULL, sent_at timestamptz
             );
             INSERT INTO orders VALUES
-                (1, 1, 'TEST-SOON', 'new', 'GoSend', NULL, NULL, now() + interval '12 minutes'),
-                (2, 1, 'TEST-LATE', 'processing', 'Grab', NULL, NULL, now() - interval '3 minutes'),
-                (3, 2, 'TEST-OTHER', 'new', 'GoSend', NULL, NULL, now()),
-                (4, 1, 'TEST-REGULAR', 'new', 'Regular', NULL, NULL, now()),
-                (5, 1, 'TEST-CANCELED', 'canceled', 'GoSend', NULL, NULL, now()),
-                (6, 1, 'TEST-FUTURE', 'new', 'GoSend', NULL, NULL, now() + interval '30 minutes'),
+                (1, 1, 'TEST-SOON', 'new', 'GoSend', NULL, NULL, now() + interval '7 hours 12 minutes'),
+                (2, 1, 'TEST-LATE', 'processing', 'Grab', NULL, NULL, now() + interval '6 hours 57 minutes'),
+                (3, 2, 'TEST-OTHER', 'new', 'GoSend', NULL, NULL, now() + interval '7 hours'),
+                (4, 1, 'TEST-REGULAR', 'new', 'Regular', NULL, NULL, now() + interval '7 hours'),
+                (5, 1, 'TEST-CANCELED', 'canceled', 'GoSend', NULL, NULL, now() + interval '7 hours'),
+                (6, 1, 'TEST-FUTURE', 'new', 'GoSend', NULL, NULL, now() + interval '7 hours 30 minutes'),
                 (7, 1, 'TEST-MISSING', 'new', 'GoSend', NULL, NULL, NULL);
             "#,
         )
@@ -265,6 +274,12 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("sudah lewat"));
+            }
+            if key == "obayito-deadline-1-0" {
+                assert!(body["content"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dalam 12 menit"));
             }
             requests.push(key);
         }
