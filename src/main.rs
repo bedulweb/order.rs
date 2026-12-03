@@ -413,6 +413,7 @@ async fn main() -> anyhow::Result<()> {
             let state = ApiState {
                 pool,
                 api_token: cfg.api_token.clone(),
+                instant_webhook: orders::webhook::InstantWebhook::from_env(&cfg)?,
                 web_dist: cfg.web_dist.clone(),
                 base_url: cfg.base_url.clone(),
                 session_path: cfg.session_path.clone(),

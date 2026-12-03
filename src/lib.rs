@@ -30,6 +30,7 @@ pub mod error;
 pub mod instant_notify;
 pub mod map;
 pub mod notify;
+mod obayito_instant;
 pub mod ocr;
 pub mod ondemand;
 pub mod orders;

@@ -30,6 +30,7 @@ pub const WIB_OFFSET: i32 = 7 * 3600;
 pub struct Scheduler {
     pub pool: PgPool,
     pub cfg: Config,
+    pub account_id: i64,
     /// True once per WIB day for each job (guards against duplicate runs).
     pub ran_batch_pagi_day: Option<u32>,
     pub ran_batch_siang_day: Option<u32>,
@@ -166,8 +167,8 @@ pub async fn tick(s: &mut Scheduler) -> Result<bool> {
     let now = Utc::now();
     if crate::batch::is_within_working_hours(
         now,
-        crate::batch::WORK_HOUR_START_MIN,
-        crate::batch::WORK_HOUR_END_MIN,
+        s.cfg.work_hour_start_min,
+        s.cfg.work_hour_end_min,
     ) && instant_batch_due(s.last_instant_batch_at, now, ib_interval)
     {
         match run_instant_batch(s).await {
@@ -385,68 +386,10 @@ pub async fn run_cancel_printed(s: &Scheduler) -> Result<()> {
 /// into ONE combined card (default every 5 min within working hours) instead
 /// of one WA message per order — same "query + one card" pattern as cancel.
 pub async fn run_instant_batch(s: &Scheduler) -> Result<()> {
-    let wz_cfg = s
-        .cfg
-        .wazapin
-        .clone()
-        .or_else(WazapinConfig::from_env)
-        .ok_or_else(|| crate::error::Error::Other("WAZAPIN not set for instant batch".into()))?;
-    let client = WazapinClient::new(wz_cfg)?;
-    if !client.config().enabled_for_instant() {
+    let Some(cfg) = s.cfg.wazapin.as_ref().filter(|cfg| cfg.enabled_for_instant()) else {
         return Ok(());
-    }
-
-    // Cap per card so a huge rush does not produce a giant PNG; the remainder
-    // stays pending and goes out on the next interval.
-    const MAX_ORDERS: usize = 50;
-    let events = crate::store::list_pending_instant_outbox(&s.pool, 200).await?;
-    let urgent: Vec<_> = events
-        .into_iter()
-        .filter(|ev| crate::notify::payload_is_urgent(&ev.payload))
-        .take(MAX_ORDERS)
-        .collect();
-
-    if urgent.is_empty() {
-        tracing::info!("instant batch: tidak ada pesanan instant menunggu");
-        return Ok(());
-    }
-
-    let mut orders = Vec::new();
-    let mut sent_ids = Vec::new();
-    for ev in &urgent {
-        let Some(oid) = ev.order_id else {
-            continue;
-        };
-        match crate::notify::load_notify_order(&s.pool, oid).await {
-            Ok(o) => {
-                orders.push(o);
-                sent_ids.push(ev.id);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    outbox_id = ev.id,
-                    order_id = oid,
-                    error = %e,
-                    "instant batch: load order failed"
-                );
-                crate::store::mark_outbox_failed(&s.pool, ev.id, &e.to_string()).await?;
-            }
-        }
-    }
-
-    if orders.is_empty() {
-        return Ok(());
-    }
-    let msg_id = crate::notify::send_instant_orders(&client, orders).await?;
-    for id in &sent_ids {
-        crate::store::mark_outbox_sent(&s.pool, *id).await?;
-    }
-    tracing::info!(
-        msg_id = %msg_id,
-        count = sent_ids.len(),
-        "instant batch sent"
-    );
-    Ok(())
+    };
+    crate::obayito_instant::send_pending(&s.pool, s.account_id, cfg).await
 }
 
 #[cfg(test)]

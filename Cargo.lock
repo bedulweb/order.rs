@@ -2023,6 +2023,7 @@ dependencies = [
  "reqwest",
  "reqwest_cookie_store",
  "resvg",
+ "ring",
  "rten",
  "rust_decimal",
  "serde",

@@ -904,6 +904,7 @@ pub async fn run_worker(pool: PgPool, cfg: Config, app_cfg: WorkerConfig) -> Res
     let mut scheduler = crate::scheduler::Scheduler {
         pool: pool.clone(),
         cfg,
+        account_id: account.id,
         ran_batch_pagi_day: None,
         ran_batch_siang_day: None,
         ran_rekap_day: None,
@@ -996,7 +997,7 @@ pub async fn run_worker(pool: PgPool, cfg: Config, app_cfg: WorkerConfig) -> Res
                 }
             }
 
-            if let Err(e) = drain_outbox(&state.pool, &state.app_cfg).await {
+            if let Err(e) = drain_outbox(&state.pool, state.account.id, &state.app_cfg).await {
                 warn!(error = %e, "outbox drain failed");
             }
         }
@@ -1039,40 +1040,17 @@ pub async fn run_worker(pool: PgPool, cfg: Config, app_cfg: WorkerConfig) -> Res
     }
 }
 
-async fn drain_outbox(pool: &PgPool, cfg: &WorkerConfig) -> Result<()> {
-    let events = claim_pending_outbox(pool, 20).await?;
-    if events.is_empty() {
-        return Ok(());
-    }
-
-    let wazapin = match cfg.wazapin.as_ref() {
-        Some(w) if w.enabled_any() => match crate::wazapin::WazapinClient::new(w.clone()) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                warn!(error = %e, "wazapin client init failed");
-                None
-            }
-        },
-        _ => None,
-    };
-
+async fn drain_outbox(pool: &PgPool, account_id: i64, cfg: &WorkerConfig) -> Result<()> {
+    let wazapin = cfg.wazapin.as_ref();
     let webhook_url = cfg.wa_webhook_url.as_deref();
-    if wazapin.is_none() && webhook_url.is_none() {
-        // Nothing to deliver — leave pending so enabling env later still drains.
+    if !wazapin.is_some_and(|w| w.enabled_any()) && webhook_url.is_none() {
         return Ok(());
     }
 
+    let reserve_instant = webhook_url.is_none() || wazapin.is_some_and(|w| w.enabled_for_instant());
+    let events = claim_pending_outbox(pool, account_id, reserve_instant, 20).await?;
     let http = reqwest::Client::new();
     for ev in events {
-        // Urgent/instant "order.created" notifications are batched by the
-        // scheduled instant-batch job (every INSTANT_BATCH_INTERVAL_MIN within
-        // working hours) into one combined card — no more one message per order
-        // during a morning rush. Leave them pending here; the job marks them
-        // sent. The job is gated to working hours, so nothing pings overnight.
-        if ev.event_type == "order.created" && crate::notify::payload_is_urgent(&ev.payload) {
-            continue;
-        }
-
         // Cancel cards are sent once per day by the scheduled cancel-printed
         // job (`run_cancel_printed`), never per-event; mark sent so the outbox
         // doesn't pile up (and cancels stay off the generic webhook as before).
@@ -1081,32 +1059,8 @@ async fn drain_outbox(pool: &PgPool, cfg: &WorkerConfig) -> Result<()> {
             continue;
         }
 
-        // 1) Cancel → Wazapin group (per-event card, gated by summary-printed)
-        if let Some(ref wz) = wazapin {
-            match crate::notify::try_handle_outbox_wazapin(pool, wz, &ev).await {
-                Ok(true) => {
-                    mark_outbox_sent(pool, ev.id).await?;
-                    continue;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    warn!(
-                        outbox_id = ev.id,
-                        error = %e,
-                        "wazapin notify failed"
-                    );
-                    mark_outbox_failed(pool, ev.id, &e.to_string()).await?;
-                    continue;
-                }
-            }
-        }
-
-        // 2) Optional generic webhook for non-instant (or all if no wazapin)
         let Some(url) = webhook_url else {
-            // Non-instant with only wazapin configured: mark sent so outbox doesn't pile up.
-            if wazapin.is_some() {
-                mark_outbox_sent(pool, ev.id).await?;
-            }
+            mark_outbox_sent(pool, ev.id).await?;
             continue;
         };
 

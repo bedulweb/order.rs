@@ -6,10 +6,10 @@ use crate::cancel_notify::{self, CancelItem, CancelOrder};
 use crate::error::{Error, Result};
 use crate::instant_notify::{self, NotifyItem, NotifyOrder};
 use crate::product_names::{self, catalog_map_from_pairs};
-use crate::store::{self, OutboxEvent};
+use crate::store;
 use crate::wazapin::WazapinClient;
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use tracing::{info, warn};
 
 /// True when outbox payload (or DB row) is urgent/instant shipping.
@@ -37,6 +37,14 @@ pub fn instant_caption(order: &NotifyOrder) -> String {
 
 /// Load one order + line items as notify card input.
 pub async fn load_notify_order(pool: &PgPool, order_id: i64) -> Result<NotifyOrder> {
+    let mut conn = pool.acquire().await?;
+    load_notify_order_on(&mut conn, order_id).await
+}
+
+pub(crate) async fn load_notify_order_on(
+    conn: &mut PgConnection,
+    order_id: i64,
+) -> Result<NotifyOrder> {
     let row = sqlx::query(
         r#"
         SELECT id, platform_order_id, platform,
@@ -47,7 +55,7 @@ pub async fn load_notify_order(pool: &PgPool, order_id: i64) -> Result<NotifyOrd
         "#,
     )
     .bind(order_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| Error::Other(format!("order {order_id} not found")))?;
 
@@ -57,7 +65,7 @@ pub async fn load_notify_order(pool: &PgPool, order_id: i64) -> Result<NotifyOrd
     let ordered: Option<chrono::DateTime<chrono::Utc>> = row.get("ordered_at");
 
     let catalog = match sqlx::query(r#"SELECT art, name FROM product_catalog"#)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
     {
         Ok(rows) => catalog_map_from_pairs(
@@ -89,7 +97,7 @@ pub async fn load_notify_order(pool: &PgPool, order_id: i64) -> Result<NotifyOrd
         "#,
     )
     .bind(order_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut items = Vec::new();
@@ -379,43 +387,6 @@ pub async fn send_batch_pdf_to_group(
         "batch pdf sent to group as document"
     );
     Ok(r.id)
-}
-
-/// Handle one outbox row for Wazapin (instant created).
-/// Returns true if this event was fully handled here (caller should mark sent/failed).
-///
-/// Cancel notifications are intentionally NOT handled here: cancel cards are
-/// sent once per day by the scheduled cancel-printed job (`run_cancel_printed`),
-/// never per-event.
-pub async fn try_handle_outbox_wazapin(
-    pool: &PgPool,
-    wazapin: &WazapinClient,
-    ev: &OutboxEvent,
-) -> Result<bool> {
-    match ev.event_type.as_str() {
-        "order.created" => {
-            if !wazapin.config().enabled_for_instant() {
-                return Ok(false);
-            }
-            let mut urgent = payload_is_urgent(&ev.payload);
-            if !urgent {
-                if let Some(oid) = ev.order_id {
-                    if let Ok(o) = load_notify_order(pool, oid).await {
-                        urgent = o.is_urgent.unwrap_or(false);
-                    }
-                }
-            }
-            if !urgent {
-                return Ok(false);
-            }
-            let oid = ev
-                .order_id
-                .ok_or_else(|| Error::Other("outbox order.created missing order_id".into()))?;
-            send_instant_notify(pool, wazapin, oid).await?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 #[cfg(test)]

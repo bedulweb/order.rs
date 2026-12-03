@@ -1955,50 +1955,31 @@ pub async fn list_events_since(
         .collect())
 }
 
-pub async fn claim_pending_outbox(pool: &PgPool, limit: i64) -> Result<Vec<OutboxEvent>> {
+pub async fn claim_pending_outbox(
+    pool: &PgPool,
+    account_id: i64,
+    reserve_instant: bool,
+    limit: i64,
+) -> Result<Vec<OutboxEvent>> {
     // No FOR UPDATE without a long-lived txn — simple poll is enough for single worker.
     let rows = sqlx::query(
         r#"
-        SELECT id, event_type, order_id, platform_order_id, payload, status, created_at, sent_at
-        FROM notification_outbox
-        WHERE status = 'pending' AND available_at <= now()
-        ORDER BY id ASC
-        LIMIT $1
+        SELECT n.id, n.event_type, n.order_id, n.platform_order_id, n.payload,
+               n.status, n.created_at, n.sent_at
+        FROM notification_outbox n
+        LEFT JOIN orders o ON o.id = n.order_id AND o.account_id = n.account_id
+        WHERE n.status = 'pending' AND n.available_at <= now() AND n.account_id = $1
+          AND NOT ($2 AND n.event_type = 'order.created' AND o.id IS NOT NULL
+              AND LOWER(CONCAT_WS(' ', o.buyer_shipping_carrier, o.shipment_provider,
+                                  o.shipping_carrier_name)) LIKE ANY($3))
+        ORDER BY n.id ASC
+        LIMIT $4
         "#,
     )
+    .bind(account_id)
+    .bind(reserve_instant)
+    .bind(crate::obayito_instant::carrier_patterns())
     .bind(limit.clamp(1, 100))
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|row| OutboxEvent {
-            id: row.get("id"),
-            event_type: row.get("event_type"),
-            order_id: row.get("order_id"),
-            platform_order_id: row.get("platform_order_id"),
-            payload: row.get("payload"),
-            status: row.get("status"),
-            created_at: row.get("created_at"),
-            sent_at: row.get("sent_at"),
-        })
-        .collect())
-}
-
-/// List pending `order.created` outbox events (available now) for the
-/// scheduled instant-batch job. Urgency is filtered in Rust via
-/// `notify::payload_is_urgent` so the keyword list stays in one place.
-pub async fn list_pending_instant_outbox(pool: &PgPool, limit: i64) -> Result<Vec<OutboxEvent>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT id, event_type, order_id, platform_order_id, payload, status, created_at, sent_at
-        FROM notification_outbox
-        WHERE status = 'pending' AND available_at <= now() AND event_type = 'order.created'
-        ORDER BY id ASC
-        LIMIT $1
-        "#,
-    )
-    .bind(limit.clamp(1, 200))
     .fetch_all(pool)
     .await?;
 

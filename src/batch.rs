@@ -15,7 +15,7 @@ use uuid::Uuid;
 pub const WIB_OFFSET_SECS: i32 = 7 * 3600;
 pub const BATCH_TIMEZONE: &str = "Asia/Jakarta";
 
-const URGENT_KEYWORDS: &[&str] = &[
+pub(crate) const URGENT_KEYWORDS: &[&str] = &[
     "anteraja",
     "instant",
     "sameday",

@@ -43,6 +43,7 @@ const MAX_CATALOG_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 pub struct ApiState {
     pub pool: PgPool,
     pub api_token: Option<String>,
+    pub instant_webhook: Option<crate::webhook::InstantWebhook>,
     /// Optional Vite `web/dist` (or deploy root). When set, SPA is served on `/`.
     pub web_dist: Option<PathBuf>,
     /// BigSeller base URL + saved session path (kept fresh by the worker) —

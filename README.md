@@ -176,6 +176,18 @@ Show `message` as-is in the app UI.
 - On BigSeller auth expiry (code `2001`): auto re-login when `AUTO_RELOGIN=true`.
 - Optional: POST outbox events to `WA_WEBHOOK_URL`.
 
+### Pesanan instan Obayito ke WhatsApp
+
+Isi `BS_ACCOUNT_CODE` dengan kode akun BigSeller Obayito di worker dan API
+(default `default`), lalu isi `WAZAPIN_API_KEY`, `WAZAPIN_CHANNEL_ID`, dan
+`WAZAPIN_GROUP_JID` untuk satu grup internal. Aktifkan `WAZAPIN_NOTIFY_INSTANT=true`.
+Worker mengirim kartu gabungan untuk pesanan instan terbuka setiap
+`INSTANT_BATCH_INTERVAL_MIN` selama jam kerja yang dikonfigurasi.
+
+Untuk perintah `instant` dari grup, daftarkan event Wazapin `message.group`
+ke `POST /v1/wazapin/webhook` dan set `WAZAPIN_WEBHOOK_SECRET` di proses API.
+Perintah ini menampilkan pesanan instan terbuka sejak tengah malam WIB.
+
 ## Notes
 
 - CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.

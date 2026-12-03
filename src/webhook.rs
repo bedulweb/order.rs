@@ -1,174 +1,194 @@
-//! Inbound Wazapin webhook → perintah dari grup WhatsApp (ops).
-//!
-//! Member grup bisa memicu notifikasi dengan mengetik kata kunci:
-//! - `instant` → kirim kartu pesanan instant ke grup yang sama (pakai channel
-//!   yang menerima pesan tersebut, jadi tidak perlu konfigurasi tambahan).
-//!
-//! Endpoint: `POST /v1/wazapin/webhook` (balas 200 cepat, kerjaan di task).
+//! Signed Wazapin group messages for the Obayito `instant` command.
 
 use crate::api::ApiState;
-use crate::error::Error;
-use crate::instant_notify::NotifyOrder;
-use crate::notify::{load_notify_order, send_instant_orders};
-use crate::wazapin::{WazapinClient, WazapinConfig};
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::wazapin::WazapinConfig;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::Value;
-use sqlx::{PgPool, Row};
-use tracing::{info, warn};
+use axum::http::{HeaderMap, StatusCode};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::Utc;
+use ring::hmac;
+use tracing::warn;
 
-/// Kata kunci grup → kartu pesanan instant.
-const CMD_INSTANT: &str = "instant";
-/// Maks order per kartu trigger (sama dengan instant batch).
-const MAX_CARD_ORDERS: usize = 50;
-
-/// Event `message.new` Wazapin (raw atau bagian `data` dari envelope Svix).
-#[derive(Debug, Clone, serde::Deserialize)]
-struct InboundMessage {
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    chat_id: Option<String>,
-    #[serde(default)]
-    direction: Option<String>,
-    #[serde(default)]
-    msg_type: Option<String>,
-    #[serde(default)]
-    channel_id: Option<String>,
+#[derive(Clone)]
+pub struct InstantWebhook {
+    cfg: WazapinConfig,
+    account_code: String,
+    signing_key: hmac::Key,
 }
 
-/// POST /v1/wazapin/webhook — terima event pesan masuk, proses di task.
-pub async fn wazapin_webhook(State(st): State<ApiState>, body: Bytes) -> Response {
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, "wazapin webhook: json invalid");
-            return (StatusCode::BAD_REQUEST, "invalid json").into_response();
+impl InstantWebhook {
+    pub fn from_env(cfg: &Config) -> Result<Option<Self>> {
+        let Some(wazapin) = cfg.wazapin.clone().filter(|w| w.enabled_for_instant()) else {
+            return Ok(None);
+        };
+        let Ok(secret) = std::env::var("WAZAPIN_WEBHOOK_SECRET") else {
+            return Ok(None);
+        };
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Ok(None);
         }
-    };
-
-    // Envelope Svix (`{ type, data }`) vs event mentah (payload flat).
-    let inner = payload
-        .get("data")
-        .filter(|d| d.is_object())
-        .unwrap_or(&payload);
-    let ev: InboundMessage = match serde_json::from_value(inner.clone()) {
-        Ok(e) => e,
-        Err(e) => {
-            warn!(error = %e, "wazapin webhook: event tidak dikenali");
-            return (StatusCode::OK, "ignored").into_response();
-        }
-    };
-
-    // Hanya teks inbound dari grup WhatsApp.
-    let Some(chat) = ev.chat_id.as_deref().filter(|c| c.ends_with("@g.us")) else {
-        return (StatusCode::OK, "ignored").into_response();
-    };
-    let is_text = ev.msg_type.as_deref().unwrap_or("text") == "text";
-    let is_inbound = ev.direction.as_deref().unwrap_or("inbound") == "inbound";
-    if !is_text || !is_inbound {
-        return (StatusCode::OK, "ignored").into_response();
+        let key = secret
+            .strip_prefix("whsec_")
+            .and_then(|encoded| STANDARD.decode(encoded).ok())
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| Error::Config("invalid WAZAPIN_WEBHOOK_SECRET".into()))?;
+        Ok(Some(Self {
+            cfg: wazapin,
+            account_code: cfg
+                .account_code
+                .as_deref()
+                .unwrap_or("default")
+                .trim()
+                .into(),
+            signing_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+        }))
     }
-    let Some(raw_cmd) = ev.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) else {
-        return (StatusCode::OK, "ignored").into_response();
-    };
-
-    let pool = st.pool.clone();
-    let cmd = raw_cmd.to_ascii_lowercase();
-    let chat = chat.to_string();
-    let channel = ev.channel_id.clone();
-    tokio::spawn(async move {
-        if let Err(e) = run_command(&pool, chat, channel, &cmd).await {
-            warn!(error = %e, cmd, "wazapin webhook command failed");
-        }
-    });
-
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
 }
 
-async fn run_command(
-    pool: &PgPool,
+#[derive(serde::Deserialize)]
+struct GroupMessage {
+    #[serde(rename = "_event_type")]
+    event_type: String,
     chat_id: String,
-    channel_id: Option<String>,
-    cmd: &str,
-) -> crate::error::Result<()> {
-    match cmd {
-        CMD_INSTANT => {
-            let orders = load_urgent_orders(pool).await?;
-            let mut cfg = WazapinConfig::from_env()
-                .ok_or_else(|| Error::Other("WAZAPIN_API_KEY / CHANNEL / GROUP not set".into()))?;
-            // Balas di grup yang sama, lewat channel yang menerima pesan.
-            cfg.group_jid = chat_id.clone();
-            if let Some(c) = channel_id.as_deref().filter(|c| !c.is_empty()) {
-                cfg.channel_id = c.to_string();
-            }
-            let client = WazapinClient::new(cfg)?;
+    channel_id: String,
+    direction: String,
+    msg_type: String,
+    body: Option<String>,
+}
 
-            if orders.is_empty() {
-                let r = client
-                    .send_text("Tidak ada pesanan instant menunggu 😊")
-                    .await?;
-                info!(msg_id = %r.id, %chat_id, "trigger instant: kosong");
-                return Ok(());
-            }
-            let msg_id = send_instant_orders(&client, orders).await?;
-            info!(msg_id, %chat_id, "trigger instant sent");
-            Ok(())
-        }
-        _ => {
-            info!(cmd, %chat_id, "wazapin webhook: perintah tidak dikenal");
-            Ok(())
-        }
+impl GroupMessage {
+    fn is_instant_command(&self, cfg: &WazapinConfig) -> bool {
+        self.event_type == "message.group"
+            && self.chat_id == cfg.group_jid
+            && self.chat_id.ends_with("@g.us")
+            && self.channel_id == cfg.channel_id
+            && self.direction == "inbound"
+            && self.msg_type == "text"
+            && self
+                .body
+                .as_deref()
+                .is_some_and(|body| body.trim().eq_ignore_ascii_case("instant"))
     }
 }
 
-/// Order urgent yang masih terbuka hari ini (WIB) — sumber kartu trigger.
-/// Keyword sama dengan feed urgent ops UI + `anteraja` (konsisten dengan batch).
-async fn load_urgent_orders(pool: &PgPool) -> crate::error::Result<Vec<NotifyOrder>> {
-    let wib = chrono::FixedOffset::east_opt(crate::batch::WIB_OFFSET_SECS).expect("WIB offset");
-    let day_start = chrono::Utc::now()
-        .with_timezone(&wib)
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("valid midnight")
-        .and_local_timezone(wib)
-        .single()
-        .expect("WIB has no DST")
-        .with_timezone(&chrono::Utc);
-
-    let rows = sqlx::query(
-        r#"
-        SELECT o.id
-        FROM orders o
-        WHERE o.state IN ('new', 'processing', 'pickup')
-          AND COALESCE(o.ordered_at, o.first_seen_at) >= $1
-          AND LOWER(CONCAT_WS(' ', o.buyer_shipping_carrier, o.shipment_provider, o.shipping_carrier_name)) LIKE ANY(ARRAY[
-              '%instant%', '%sameday%', '%same day%', '%same-day%', '%prioritas%',
-              '%gojek%', '%gosend%', '%grab%', '%paxel%', '%anteraja%'
-          ])
-        ORDER BY o.ordered_at DESC NULLS LAST, o.id DESC
-        LIMIT 200
-        "#,
-    )
-    .bind(day_start)
-    .fetch_all(pool)
-    .await?;
-
-    let mut orders = Vec::new();
-    for r in rows {
-        let id: i64 = r.get("id");
-        match load_notify_order(pool, id).await {
-            Ok(o) => {
-                orders.push(o);
-                if orders.len() >= MAX_CARD_ORDERS {
-                    break;
-                }
-            }
-            Err(e) => warn!(order_id = id, error = %e, "trigger instant: load order gagal"),
-        }
+pub async fn wazapin_webhook(
+    State(st): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(settings) = st.instant_webhook else {
+        return StatusCode::NOT_FOUND;
+    };
+    if !valid_signature(
+        &settings.signing_key,
+        &headers,
+        &body,
+        Utc::now().timestamp(),
+    ) {
+        return StatusCode::UNAUTHORIZED;
     }
-    Ok(orders)
+    let Ok(message) = serde_json::from_slice::<GroupMessage>(&body) else {
+        return StatusCode::NO_CONTENT;
+    };
+    if message.is_instant_command(&settings.cfg) {
+        tokio::spawn(async move {
+            if let Err(error) =
+                crate::obayito_instant::send_today(&st.pool, &settings.account_code, settings.cfg)
+                    .await
+            {
+                warn!(%error, "Obayito instant command failed");
+            }
+        });
+    }
+    StatusCode::NO_CONTENT
+}
+
+fn valid_signature(key: &hmac::Key, headers: &HeaderMap, body: &[u8], now: i64) -> bool {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let (Some(id), Some(timestamp), Some(signature)) = (
+        header("svix-id"),
+        header("svix-timestamp"),
+        header("svix-signature"),
+    ) else {
+        return false;
+    };
+    let Ok(seconds) = timestamp.parse::<i64>() else {
+        return false;
+    };
+    if seconds.abs_diff(now) > 300 {
+        return false;
+    }
+
+    let mut signed = format!("{id}.{timestamp}.").into_bytes();
+    signed.extend_from_slice(body);
+    signature
+        .split_ascii_whitespace()
+        .filter_map(|value| value.strip_prefix("v1,"))
+        .filter_map(|value| STANDARD.decode(value).ok())
+        .any(|tag| hmac::verify(key, &signed, &tag).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instant_requires_the_configured_group_and_channel() {
+        let cfg = WazapinConfig {
+            base_url: String::new(),
+            api_key: String::new(),
+            channel_id: "test-channel".into(),
+            group_jid: "123@g.us".into(),
+            org_slug: None,
+            notify_instant: true,
+            notify_cancel: false,
+            notify_batch: false,
+            mention_all: false,
+        };
+        let mut message: GroupMessage = serde_json::from_value(serde_json::json!({
+            "_event_type": "message.group",
+            "chat_id": "123@g.us",
+            "channel_id": "test-channel",
+            "direction": "inbound",
+            "msg_type": "text",
+            "body": " Instant "
+        }))
+        .unwrap();
+        assert!(message.is_instant_command(&cfg));
+
+        message.chat_id = "999@g.us".into();
+        assert!(!message.is_instant_command(&cfg));
+        message.chat_id = cfg.group_jid.clone();
+        message.channel_id = "other-channel".into();
+        assert!(!message.is_instant_command(&cfg));
+        message.channel_id = cfg.channel_id.clone();
+        message.direction = "outbound".into();
+        assert!(!message.is_instant_command(&cfg));
+        message.direction = "inbound".into();
+        message.event_type = "message.new".into();
+        assert!(!message.is_instant_command(&cfg));
+    }
+
+    #[test]
+    fn validates_signature_over_raw_body_and_timestamp() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test key");
+        let body = br#"{"body":"instant"}"#;
+        let mut signed = b"msg_test.1000.".to_vec();
+        signed.extend_from_slice(body);
+        let signature = STANDARD.encode(hmac::sign(&key, &signed).as_ref());
+        let mut headers = HeaderMap::new();
+        headers.insert("svix-id", "msg_test".parse().unwrap());
+        headers.insert("svix-timestamp", "1000".parse().unwrap());
+        headers.insert("svix-signature", format!("v1,{signature}").parse().unwrap());
+
+        assert!(valid_signature(&key, &headers, body, 1000));
+        assert!(!valid_signature(&key, &headers, b"tampered", 1000));
+        assert!(!valid_signature(&key, &headers, body, 1301));
+        headers.remove("svix-signature");
+        assert!(!valid_signature(&key, &headers, body, 1000));
+    }
 }
