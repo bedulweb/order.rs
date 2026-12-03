@@ -31,6 +31,7 @@ pub mod instant_notify;
 pub mod map;
 pub mod notify;
 mod obayito_instant;
+mod obayito_reminder;
 pub mod ocr;
 pub mod ondemand;
 pub mod orders;

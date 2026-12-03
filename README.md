@@ -188,6 +188,13 @@ Untuk perintah `instant` dari grup, daftarkan event Wazapin `message.group`
 ke `POST /v1/wazapin/webhook` dan set `WAZAPIN_WEBHOOK_SECRET` di proses API.
 Perintah ini menampilkan pesanan instan terbuka sejak tengah malam WIB.
 
+Untuk pengingat batas kirim, jalankan migrasi `docs/sql/009_obayito_deadline_reminders.sql`
+dan set `WAZAPIN_NOTIFY_DEADLINE=true` pada worker. Worker memeriksa tiap menit
+dan mengirim satu pengingat per pesanan instan yang masih terbuka, mulai 15
+menit sebelum `ship_by_at`. Pesanan yang belum selesai dan tenggatnya terlewat
+saat worker sedang mati tetap diperiksa setelah worker hidup kembali.
+
+
 ## Notes
 
 - CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.

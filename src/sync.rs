@@ -917,6 +917,9 @@ pub async fn run_worker(pool: PgPool, cfg: Config, app_cfg: WorkerConfig) -> Res
         account_code: Some(account.code.clone()),
     };
 
+    let _deadline_reminders =
+        crate::obayito_reminder::start(pool.clone(), account.id, app_cfg.wazapin.as_ref())?;
+
     let mut last_cancel_day: Option<u32> = None;
     let mut tick_n: u64 = 0;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(app_cfg.new_interval_secs));

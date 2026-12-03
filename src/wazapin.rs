@@ -170,9 +170,23 @@ impl WazapinClient {
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.post_json_with_key(path, body, None).await
+    }
+
+    async fn post_json_with_key(
+        &self,
+        path: &str,
+        body: &Value,
+        send_key: Option<&str>,
+    ) -> Result<Value> {
         let url = format!("{}{path}", self.cfg.base_url);
-        let resp = self
-            .apply_headers(self.http.post(&url).json(body))
+        let mut request = self.apply_headers(self.http.post(&url).json(body));
+        if let Some(key) = send_key {
+            request = request
+                .header("Idempotency-Key", key)
+                .timeout(Duration::from_secs(12));
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| Error::Other(format!("wazapin POST {path}: {e}")))?;
@@ -234,14 +248,42 @@ impl WazapinClient {
 
     pub async fn send_text(&self, body: &str) -> Result<SendResult> {
         self.ensure_channel_ready().await?;
+        self.send_text_with_key(body, None).await
+    }
+
+    pub(crate) async fn send_text_with_key(
+        &self,
+        body: &str,
+        send_key: Option<&str>,
+    ) -> Result<SendResult> {
         let payload = json!({
             "channel_id": self.cfg.channel_id,
             "to": self.cfg.group_jid,
             "type": "text",
             "content": { "body": body },
         });
-        let v = self.post_json("/v1/messages", &payload).await?;
+        let v = self
+            .post_json_with_key("/v1/messages", &payload, send_key)
+            .await?;
         parse_send(&v)
+    }
+
+    pub(crate) async fn message_status(&self, id: &str) -> Result<String> {
+        let mut url = reqwest::Url::parse(&self.cfg.base_url)
+            .map_err(|error| Error::Config(format!("invalid Wazapin URL: {error}")))?;
+        url.path_segments_mut()
+            .map_err(|_| Error::Config("invalid Wazapin URL base".into()))?
+            .pop_if_empty()
+            .extend(["v1", "messages", id]);
+        let value: Value = self
+            .apply_headers(self.http.get(url))
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(parse_send(&value)?.status)
     }
 
     pub async fn send_image(&self, media_url: &str, caption: &str) -> Result<SendResult> {
